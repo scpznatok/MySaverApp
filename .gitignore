@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MySaver runtime and local configuration
+/.env*
+!/.env.example
+/data/
