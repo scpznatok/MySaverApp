@@ -3,7 +3,7 @@ import re
 import secrets
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -19,22 +19,24 @@ from aiogram.types import (
     InlineQueryResultCachedVideo,
     InlineQueryResultsButton,
     KeyboardButton,
-    LinkPreviewOptions,
     Message,
     ReplyKeyboardMarkup,
 )
 from aiogram.types.inline_query_result_union import InlineQueryResultUnion
 
+from . import collections
 from .config import Config
+from .exports import NO_FILE_EXPORT
 from .jobs import CANCEL, Jobs, timestamp
 from .links import links, normalize
 from .model import Action, MediaError, Request, Subscriber
-from .music import Music
 from .providers import SUPPORTED_QUALITY, Providers
 from .store import Store
 
 LABELS: dict[Action, str] = {
     "video": "Відео",
+    "compress": "Стиснути відео",
+    "tgs": "Анімований стікер TGS",
     "mp3": "MP3",
     "m4a": "M4A",
     "opus": "OPUS",
@@ -51,17 +53,18 @@ LABELS: dict[Action, str] = {
     "trim": "Обрізати",
     "sticker": "Статичний стікер",
     "video_sticker": "Відеостікер · до 3 с",
-    "recognize": "Розпізнати через AudD",
-    "original": "Звук допису",
+    "original": "Оригінальне аудіо",
+    "trim_audio": "Обрізати аудіо",
+    "detail": "Інформація та доступна якість",
+    "profile_posts": "Останні публікації власника",
+    "photo_item": "Фото за номером",
     "avatar": "Аватарка",
     "story": "Історії",
     "photos_audio": "Фото й звук",
     "post": "Усі файли допису",
 }
-PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 SETTINGS = "Налаштування"
 SITES = "Підтримувані сайти"
-SEARCH = "Знайти музику"
 CONVERTER = "Конвертер"
 ADMIN_SECTIONS = (
     ("home", "Огляд"),
@@ -135,25 +138,25 @@ def file_from(message: Message) -> tuple[Any, str] | None:
         return message.video_note, "video"
     if message.photo:
         return message.photo[-1], "image"
+    if message.sticker and message.sticker.is_animated:
+        return message.sticker, "tgs"
     if message.document:
+        if (message.document.file_name or "").lower().endswith(".tgs"):
+            return message.document, "tgs"
         mime = message.document.mime_type or ""
         return message.document, mime.split("/", 1)[0] if "/" in mime else "document"
     return None
 
 
 class Interface:
-    def __init__(self, config: Config, store: Store, providers: Providers, jobs: Jobs, music: Music):
+    def __init__(self, config: Config, store: Store, providers: Providers, jobs: Jobs):
         self.config = config
         self.store = store
         self.providers = providers
         self.jobs = jobs
-        self.music = music
         self.menus: dict[str, Menu] = {}
         self.prompts: dict[tuple[int, int], Prompt] = {}
-        self.search: dict[int, float] = {}
         self.inline_links: dict[str, tuple[int, str, float]] = {}
-        self.searching: set[int] = set()
-        self.last_search: dict[int, float] = {}
 
     def allowed(self, user: int, chat: int, chat_type: str) -> bool:
         return user in self.config.users and (chat_type == "private" or chat in self.config.groups)
@@ -198,8 +201,6 @@ class Interface:
             return
         rows = [[KeyboardButton(text=CONVERTER, style="primary"), KeyboardButton(text=SETTINGS)]]
         default = [KeyboardButton(text=SITES)]
-        if self.config.music_contact:
-            default.insert(0, KeyboardButton(text=SEARCH))
         await message.answer(
             "MySaver\nНадішли посилання або файл.",
             reply_markup=ReplyKeyboardMarkup(keyboard=[*rows, default], resize_keyboard=True),
@@ -218,7 +219,11 @@ class Interface:
             try:
                 platform, url = normalize(raw)
                 quality = await self.store.quality(sender.id, platform)
-                actions = await self.providers.actions(platform, url, quality)
+                actions: list[Action] = await self.providers.actions(platform, url, quality)
+                if platform == "instagram" and (
+                    sender.id not in self.config.admins or message.chat.type != "private"
+                ):
+                    actions = [a for a in actions if a not in {"story", "avatar", "profile_posts"}]
                 if not actions:
                     errors.append(platform)
                     continue
@@ -228,14 +233,19 @@ class Interface:
                 errors.append("посилання")
         if not batch:
             if message.chat.type == "private":
-                await message.answer("Для цих посилань завантаження зараз недоступне.")
+                if len(errors) == 1 and errors[0] in NO_FILE_EXPORT:
+                    await message.answer(
+                        f"{errors[0]}: для цього посилання немає дозволеного експорту аудіофайлу. "
+                        "Інший запис замість твого не підставляю."
+                    )
+                else:
+                    await message.answer("Для цих посилань завантаження зараз недоступне.")
             return
         if message.chat.type != "private":
             if not await self.store.auto_enabled(message.chat.id):
                 return
-            for platform, url, actions, quality in batch[:1]:
-                if "video" in actions:
-                    await self.submit(message, sender.id, Request(platform, url, "video", quality))
+            for platform, url, actions, quality in batch:
+                await self.submit(message, sender.id, Request(platform, url, actions[0], quality))
             return
         if len(batch) > 1:
             accepted = tuple(item[1] for item in batch)
@@ -247,6 +257,9 @@ class Interface:
             await message.answer(text, reply_markup=keyboard([[button("Завантажити", f"do:{key}:0", True)]]))
             return
         platform, url, actions, quality = batch[0]
+        if await self.store.user_auto(sender.id, platform):
+            await self.submit(message, sender.id, Request(platform, url, actions[0], quality))
+            return
         menu = Menu(
             sender.id, message.chat.id, time.monotonic() + 900, (url,), platform, tuple(actions), quality
         )
@@ -260,6 +273,10 @@ class Interface:
         request: Request,
         existing: bool = False,
     ) -> None:
+        if request.platform == "instagram" and request.action in {"avatar", "story", "profile_posts"}:
+            if user not in self.config.admins or message.chat.type != "private" or message.chat.id != user:
+                return
+            request = replace(request, scope=f"instagram-owner:{user}")
         progress = message
         if existing:
             await message.edit_text("У черзі…", reply_markup=CANCEL)
@@ -287,6 +304,20 @@ class Interface:
             )
             return
         args = query.data.split(":")
+        if args[0] == "collection" and len(args) == 2:
+            sub = Subscriber(message.chat.id, uid, message.message_id)
+            try:
+                async with self.jobs.scheduler:
+                    changed = await collections.mark(self.store, sub, args[1])
+                    if changed:
+                        self.jobs.wake.set()
+            except MediaError as exc:
+                await query.answer(str(exc))
+                return
+            await query.answer("Готово" if changed else "Дія вже недоступна.")
+            if changed:
+                await collections.render(self.jobs, sub, active=args[1] not in {"pause", "cancel"})
+            return
         if args[0] == "setting":
             await self.settings_callback(query, message, args)
             return
@@ -321,18 +352,17 @@ class Interface:
         action = menu.actions[index] if args[0] in {"do", "range"} else "video"
         quality = index if args[0] == "pick" else menu.quality
         if args[0] == "range" and action in {"playlist", "playlist_mp3", "board"}:
-            self.search.pop(uid, None)
             self.prompts[(message.chat.id, uid)] = Prompt(menu, action, collection=True)
-            await message.edit_text(
-                f"Введи першу й останню позиції, до {self.config.batch} за раз. Наприклад 1 10."
-            )
+            cap = collections.MAX_ENTRIES
+            await message.edit_text(f"Введи першу й останню позиції, до {cap} за раз. Наприклад 1 10.")
             return
-        if action in {"trim", "subtitles"}:
-            self.search.pop(uid, None)
+        if action in {"trim", "trim_audio", "subtitles", "photo_item"}:
             self.prompts[(message.chat.id, uid)] = Prompt(menu, action)
             hint = (
                 "Введи початок і кінець, наприклад 0:12 0:27."
-                if action == "trim"
+                if action in {"trim", "trim_audio"}
+                else "Введи номер фотографії в каруселі, починаючи з 1."
+                if action == "photo_item"
                 else ("Введи код мови субтитрів, наприклад uk або en.")
             )
             await message.edit_text(hint)
@@ -397,9 +427,6 @@ class Interface:
         if raw == CONVERTER:
             await message.answer("Надішли фото, аудіо або відео. Покажу формати, які можна з нього отримати.")
             return
-        if raw == SEARCH:
-            await self.music_command(message)
-            return
         if urls:
             await self.offer_links(message, urls)
             return
@@ -412,11 +439,14 @@ class Interface:
             self.prompts.pop((message.chat.id, uid), None)
             if kind == "audio":
                 actions: tuple[Action, ...] = ("mp3", "m4a", "opus", "wav", "trim")
+            elif kind == "tgs":
+                actions = ("tgs",)
             elif kind == "image":
                 actions = ("webp", "sticker")
             elif kind == "video":
                 actions = (
                     "video",
+                    "compress",
                     "mp3",
                     "m4a",
                     "opus",
@@ -430,8 +460,6 @@ class Interface:
             else:
                 await message.answer("Надішли медіафайл із розпізнаваним типом або як фото, аудіо чи відео.")
                 return
-            if self.config.audd and kind != "image":
-                actions = (*actions, "recognize")
             menu = Menu(
                 uid,
                 message.chat.id,
@@ -444,16 +472,12 @@ class Interface:
             )
             key = self.bounded_menu(menu)
             text = "Що зробити з файлом?"
-            if "recognize" in actions:
-                text += "\nДля розпізнавання MySaver надішле до 12 секунд аудіо в AudD."
             await message.answer(text, reply_markup=self.menu_markup(key, menu))
             return
         prompt = self.prompts.get((message.chat.id, uid))
         if prompt and prompt.menu.expires >= time.monotonic():
             await self.read_prompt(message, prompt, raw)
             return
-        if self.search.pop(uid, 0) >= time.monotonic() and raw:
-            await self.search_for(message, raw)
 
     async def read_prompt(self, message: Message, prompt: Prompt, raw: str) -> None:
         menu = prompt.menu
@@ -463,13 +487,26 @@ class Interface:
                 await message.answer("Вкажи дві позиції, наприклад 1 10.")
                 return
             first, last = map(int, fields)
-            if not 1 <= first <= last <= 10000 or last - first + 1 > self.config.batch:
-                await message.answer(f"Діапазон має містити до {self.config.batch} позицій.")
+            cap = collections.MAX_ENTRIES
+            if not 1 <= first <= last <= 10000 or last - first + 1 > cap:
+                await message.answer(f"Діапазон має містити до {cap} позицій.")
                 return
             request = Request(
                 menu.platform, menu.sources[0], prompt.action, menu.quality, range_start=first, range_end=last
             )
-        elif prompt.action == "trim":
+        elif prompt.action == "photo_item":
+            if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= self.config.batch:
+                await message.answer(f"Вкажи номер від 1 до {self.config.batch}.")
+                return
+            request = Request(
+                menu.platform,
+                menu.sources[0],
+                "photo_item",
+                menu.quality,
+                range_start=int(raw),
+                range_end=int(raw),
+            )
+        elif prompt.action in {"trim", "trim_audio"}:
             try:
                 start, end = (seconds(part) for part in raw.split())
                 if start >= end:
@@ -477,7 +514,7 @@ class Interface:
             except ValueError:
                 await message.answer("Вкажи два значення, наприклад 0:12 0:27.")
                 return
-            request = self.request(menu, "trim", menu.quality, start=start, end=end)
+            request = self.request(menu, prompt.action, menu.quality, start=start, end=end)
         else:
             if not re.fullmatch(r"[a-z]{2,3}(?:-[A-Z]{2})?", raw.strip()):
                 await message.answer("Вкажи код мови, наприклад uk, en або pt-BR.")
@@ -486,43 +523,32 @@ class Interface:
         self.prompts.pop((message.chat.id, menu.user), None)
         await self.submit(message, menu.user, request)
 
-    async def music_command(self, message: Message, command: CommandObject | None = None) -> None:
-        sender = message.from_user
-        if sender is None or sender.id not in self.config.users or message.chat.type != "private":
-            return
-        if not self.config.music_contact:
-            await message.answer("Пошук музики ще не налаштований.")
-            return
-        self.prompts.pop((message.chat.id, sender.id), None)
-        if command and command.args:
-            await self.search_for(message, command.args)
-        else:
-            self.search[sender.id] = time.monotonic() + 300
-            await message.answer("Напиши назву треку. За бажанням додай виконавця.")
-
-    async def search_for(self, message: Message, title: str) -> None:
-        user = message.from_user
-        if user is None:
-            return
-        now = time.monotonic()
-        if user.id in self.searching or now - self.last_search.get(user.id, -60) < 4:
-            await message.answer("Зачекай кілька секунд перед наступним пошуком.")
-            return
-        self.searching.add(user.id)
-        self.last_search[user.id] = now
-        try:
-            result = await self.music.search(title)
-        except MediaError as exc:
-            result = str(exc)
-        finally:
-            self.searching.discard(user.id)
-        await message.answer(result, link_preview_options=PREVIEW_OFF)
-
     async def settings(self, message: Message) -> None:
         rows = [[button("YouTube", "setting:youtube"), button("TikTok", "setting:tiktok")]]
-        await message.answer("Якість за замовчуванням", reply_markup=keyboard(rows))
+        for name in await self.providers.enabled_platforms():
+            state = (
+                "увімк."
+                if message.from_user and await self.store.user_auto(message.from_user.id, name)
+                else "вимк."
+            )
+            rows.append([button(f"Авто · {name} · {state}", f"setting:auto:{name}")])
+        await message.answer("Якість і автозавантаження", reply_markup=keyboard(rows))
 
     async def settings_callback(self, query: CallbackQuery, message: Message, args: list[str]) -> None:
+        if len(args) == 3 and args[1] == "auto" and message.chat.type == "private":
+            if args[2] not in await self.providers.enabled_platforms():
+                await query.answer("Платформу вимкнено.")
+                return
+            enabled = await self.store.toggle_user_auto(query.from_user.id, args[2])
+            await query.answer("Увімкнено" if enabled else "Вимкнено")
+            markup = message.reply_markup
+            if markup:
+                for row in markup.inline_keyboard:
+                    for key in row:
+                        if key.callback_data == query.data:
+                            key.text = f"Авто · {args[2]} · " + ("увімк." if enabled else "вимк.")
+                await message.edit_reply_markup(reply_markup=markup)
+            return
         if len(args) < 2 or args[1] not in {"youtube", "tiktok"} or message.chat.type != "private":
             await query.answer()
             return
@@ -572,15 +598,12 @@ class Interface:
 
     async def admin_overview(self) -> str:
         total, active, _, _ = await self.store.stats()
-        queue, cached, groups, recognition = await self.store.runtime_stats()
+        queue, cached, groups = await self.store.runtime_stats()
         states = {row["state"]: row["n"] for row in queue}
         oldest = min((row["oldest"] for row in queue if row["state"] == "queued"), default=None)
         wait = f"\nНайдовше в черзі · {max(0, int(time.time()) - oldest) // 60} хв" if oldest else ""
         disk = await asyncio.to_thread(shutil.disk_usage, self.config.data)
         enabled = await self.providers.enabled_platforms()
-        recognition_line = (
-            f"AudD · {recognition}/10 запитів за добу UTC" if self.config.audd else "AudD · вимкнено"
-        )
         return (
             "MySaver · Огляд\n\n"
             f"Користувачів · {total}, активних за 7 днів · {active}\n"
@@ -589,8 +612,7 @@ class Interface:
             f"Увімкнено платформ · {len(enabled)}\n"
             f"Груп з автозавантаженням · {groups}\n"
             f"Чинних записів кешу · {cached}\n"
-            f"Вільно на диску · {disk.free / 1024**3:.1f} ГБ\n"
-            f"{recognition_line}"
+            f"Вільно на диску · {disk.free / 1024**3:.1f} ГБ"
         )
 
     async def admin_callback(self, query: CallbackQuery, message: Message, args: list[str]) -> None:
@@ -682,7 +704,18 @@ class Interface:
                 actions = []
                 platform, source, quality = "", "", 720
             for action in actions:
-                if action not in {"video", "mp3", "photos"}:
+                if action in {
+                    "playlist",
+                    "playlist_mp3",
+                    "board",
+                    "story",
+                    "avatar",
+                    "profile_posts",
+                    "detail",
+                    "photo_item",
+                    "trim",
+                    "trim_audio",
+                }:
                     continue
                 key = Request(platform, source, action, quality).key()
                 for index, item in enumerate(await self.store.get_cache(key)):
@@ -717,7 +750,6 @@ class Interface:
         router = Router(name="mysaver")
         router.message.register(self.start, CommandStart())
         router.message.register(self.admin, Command("admin"))
-        router.message.register(self.music_command, Command("music"))
         router.message.register(self.group_auto, Command("auto"), F.chat.type.in_({"group", "supergroup"}))
         router.callback_query.register(self.callback)
         router.inline_query.register(self.inline)

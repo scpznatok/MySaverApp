@@ -39,22 +39,21 @@ class Config:
     local_api: str = ""
     cobalt: str = ""
     cobalt_key: str = ""
-    audd: str = ""
-    music_contact: str = ""
     workers: int = 2
     max_mib: int = 128
     timeout: int = 240
     batch: int = 20
     verified_routes: frozenset[str] = frozenset()
     threads_token: str = ""
+    jamendo_client: str = ""
 
     def verified(self, platform: str, provider: str, action: str) -> bool:
         base = f"{platform}:{provider.lower()}"
         return f"{base}:{action}" in self.verified_routes
 
-    @property
-    def instagram_session(self) -> bool:
-        return bool(os.getenv("INSTAGRAM_LOGIN") and os.getenv("INSTAGRAM_SESSION_FILE"))
+    instagram_token: str = ""
+    instagram_graph_version: str = ""
+    instagram_owner: str = ""
 
     @property
     def max_upload(self) -> int:
@@ -81,12 +80,14 @@ class Config:
             internal_url("LOCAL_BOT_API"),
             internal_url("COBALT_URL"),
             os.getenv("COBALT_API_KEY", ""),
-            os.getenv("AUDD_API_TOKEN", ""),
-            os.getenv("MUSICBRAINZ_CONTACT", "").strip(),
             bounded("MYSAVER_WORKERS", 2, 1, 8),
             bounded("MYSAVER_MAX_MIB", 128, 1, 1900),
             bounded("MYSAVER_TIMEOUT", 240, 30, 1800),
             bounded("MYSAVER_BATCH", 20, 2, 100),
             frozenset(os.getenv("VERIFIED_ROUTES", "").lower().replace(",", " ").split()),
             os.getenv("THREADS_ACCESS_TOKEN", "").strip(),
+            os.getenv("JAMENDO_CLIENT_ID", "").strip(),
+            os.getenv("INSTAGRAM_ACCESS_TOKEN", "").strip(),
+            os.getenv("INSTAGRAM_GRAPH_VERSION", "").strip(),
+            os.getenv("INSTAGRAM_OWNER_USERNAME", "").strip().lower(),
         )

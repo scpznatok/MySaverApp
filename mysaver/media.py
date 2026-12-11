@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import math
 import os
@@ -103,9 +104,28 @@ async def run(
     budget: int,
     extra_env: tuple[str, ...] = (),
 ) -> bytes:
-    allowed = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "LANG", "LC_ALL")
+    allowed = (
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+    )
     environment = {key: os.environ[key] for key in (*allowed, *extra_env) if key in os.environ}
-    environment.update({"PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1"})
+    environment.update(
+        {
+            "PYTHONUTF8": "1",
+            "PYTHONNOUSERSITE": "1",
+            "HOME": str(directory),
+            "TMPDIR": str(directory),
+            "TEMP": str(directory),
+            "TMP": str(directory),
+        }
+    )
     proc = await asyncio.create_subprocess_exec(
         *command,
         cwd=directory,
@@ -176,6 +196,38 @@ async def inspect_media(source: Path, budget: int) -> tuple[bool, bool, float]:
         raise MediaError("media_format", "Не вдалося прочитати цей формат медіа.") from exc
 
 
+async def audit_audio(path: Path, action: str, max_size: int) -> bool:
+    if action not in AUDIO or path.suffix.lower() != "." + action:
+        return False
+    try:
+        data = json.loads(
+            await run(
+                "ffprobe",
+                "-v",
+                "error",
+                *MEDIA_INPUT,
+                "-show_entries",
+                "stream=codec_type,codec_name:format=format_name",
+                "-of",
+                "json",
+                str(path),
+                directory=path.parent,
+                budget=max_size * 4,
+            )
+        )
+    except (CommandError, ValueError):
+        return False
+    streams = data.get("streams", [])
+    audio = [s.get("codec_name") for s in streams if s.get("codec_type") == "audio"]
+    if len(audio) != 1:
+        return False
+    codec = str(audio[0])
+    formats = set(data.get("format", {}).get("format_name", "").split(","))
+    expected = {"mp3": ("mp3", "mp3"), "m4a": ("m4a", "aac"), "opus": ("ogg", "opus"), "wav": ("wav", "pcm_")}
+    container, encoding = expected[action]
+    return container in formats and (codec.startswith(encoding) if action == "wav" else codec == encoding)
+
+
 async def ffmpeg(directory: Path, budget: int, *args: str) -> None:
     try:
         await run(
@@ -197,6 +249,37 @@ async def ffmpeg(directory: Path, budget: int, *args: str) -> None:
         raise MediaError("ffmpeg", "Не вдалося обробити цей файл.") from exc
 
 
+def animated_sticker(source: Path, max_size: int) -> Result:
+    if source.stat().st_size > min(65536, max_size):
+        raise MediaError("sticker_size", "Для TGS межа 64 КіБ.")
+    try:
+        with gzip.open(source, "rb") as stream:
+            raw = stream.read(2 * 1024**2 + 1)
+        if len(raw) > 2 * 1024**2:
+            raise ValueError
+        body = json.loads(raw)
+        fps = body["fr"]
+        if (
+            body["w"] != 512
+            or body["h"] != 512
+            or fps not in (30, 60)
+            or not 0 < body["op"] - body["ip"] <= 3 * fps
+            or not isinstance(body["layers"], list)
+            or not body["layers"]
+            or body.get("assets")
+            or body.get("fonts")
+        ):
+            raise ValueError
+    except (OSError, EOFError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise MediaError(
+            "sticker_format", "Потрібна векторна TGS-анімація Telegram 512×512, до 3 секунд."
+        ) from exc
+    target = source.with_name("sticker.tgs")
+    if target != source:
+        shutil.copyfile(source, target)
+    return verified(target, "sticker", max_size)
+
+
 async def convert(
     source: Path,
     action: Action,
@@ -204,24 +287,37 @@ async def convert(
     start: float = 0,
     end: float = 0,
 ) -> Result:
+    if action == "tgs":
+        return await asyncio.to_thread(animated_sticker, source, max_size)
+    if action not in {
+        "compress",
+        *AUDIO,
+        "trim",
+        "trim_audio",
+        "video_sticker",
+        "gif",
+        "webp",
+        "sticker",
+        "video",
+    }:
+        raise MediaError("format", "Ця дія більше недоступна.")
     directory = source.parent
     budget = max_size * 4
     video, audio, duration = await inspect_media(source, budget)
     if not (video or audio):
         raise MediaError("no_stream", "У файлі немає аудіо або відео.")
-    if action == "trim" and not (0 <= start < end <= duration + 0.05):
+    if action in {"trim", "trim_audio"} and not (0 <= start < end <= duration + 0.05):
         raise MediaError("trim_range", "Вкажи початок і кінець у межах тривалості файла.")
     if action == "video_sticker" and not (video and duration > 0 and 0 <= start < duration):
         raise MediaError("sticker_input", "Потрібен відеофайл і коректний час початку.")
     initial = (*MEDIA_INPUT, "-threads", "2", "-ss", str(start), "-i", str(source))
-    limit = ("-t", str(end - start)) if action == "trim" else ()
-    if action in AUDIO or action == "recognize" or (action == "trim" and not video):
+    limit = ("-t", str(end - start)) if action in {"trim", "trim_audio"} else ()
+    if action in AUDIO or action == "trim_audio" or (action == "trim" and not video):
         if not audio:
             raise MediaError("no_audio", "У файлі немає аудіодоріжки.")
-        suffix = "mp3" if action in {"trim", "recognize"} else action
-        output = directory / f"mysaver.{suffix}"
-        options = ("-t", "12", "-ac", "1", "-ar", "22050") if action == "recognize" else limit
-        await ffmpeg(directory, budget, *initial, *options, "-map", "0:a:0", *AUDIO[suffix], str(output))
+        suffix = "mp3" if action in {"trim", "trim_audio"} else action
+        output = directory / f"converted-{source.stem}.{suffix}"
+        await ffmpeg(directory, budget, *initial, *limit, "-map", "0:a:0", *AUDIO[suffix], str(output))
         return verified(output, "audio" if suffix in {"mp3", "m4a"} else "document", max_size)
     if not video:
         raise MediaError("no_video", "Для цього формату потрібне відео або зображення.")
@@ -288,6 +384,39 @@ async def convert(
             )
         files_max = min(max_size, 512 * 1024) if action == "sticker" else max_size
         return verified(output, "sticker" if action == "sticker" else "document", files_max)
+    if action == "compress":
+        output = directory / "compact.mp4"
+        await ffmpeg(
+            directory,
+            budget,
+            *initial,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            "scale='min(iw,640)':'min(ih,640)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-threads",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            str(output),
+        )
+        result = verified(output, "video", max_size)
+        sizes = await asyncio.to_thread(lambda: (output.stat().st_size, source.stat().st_size))
+        return Result(result.files, f"Після стискання: {sizes[0]:,} Б (було {sizes[1]:,} Б).")
     output = directory / "mysaver.mp4"
     await ffmpeg(
         directory,

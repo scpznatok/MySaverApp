@@ -1,0 +1,34 @@
+services:
+  bot:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 192
+    mem_limit: 1500m
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in .env}
+      ADMIN_IDS: ${ADMIN_IDS:?set ADMIN_IDS in .env}
+      ALLOWED_USER_IDS: ${ALLOWED_USER_IDS:-}
+      ALLOWED_GROUP_IDS: ${ALLOWED_GROUP_IDS:-}
+      MYSAVER_WORKERS: ${MYSAVER_WORKERS:-2}
+      MYSAVER_MAX_MIB: ${MYSAVER_MAX_MIB:-128}
+      MYSAVER_TIMEOUT: ${MYSAVER_TIMEOUT:-240}
+      MYSAVER_BATCH: ${MYSAVER_BATCH:-20}
+      VERIFIED_PLATFORMS: ${VERIFIED_PLATFORMS:-}
+      VERIFIED_ROUTES: ${VERIFIED_ROUTES:-}
+      LOCAL_BOT_API: ${LOCAL_BOT_API:-}
+      COBALT_URL: ${COBALT_URL:-}
+      COBALT_API_KEY: ${COBALT_API_KEY:-}
+      JAMENDO_CLIENT_ID: ${JAMENDO_CLIENT_ID:-}
+      INSTAGRAM_ACCESS_TOKEN: ${INSTAGRAM_ACCESS_TOKEN:-}
+      INSTAGRAM_OWNER_USERNAME: ${INSTAGRAM_OWNER_USERNAME:-}
+      INSTAGRAM_GRAPH_VERSION: ${INSTAGRAM_GRAPH_VERSION:-}
+      THREADS_ACCESS_TOKEN: ${THREADS_ACCESS_TOKEN:-}
+    volumes:
+      - data:/data
+volumes:
+  data:

@@ -1,0 +1,19 @@
+services:
+  bot:
+    depends_on: [telegram-api]
+    environment:
+      LOCAL_BOT_API: http://telegram-api:8081
+    group_add: ["101"]
+    volumes:
+      - telegram-files:/var/lib/telegram-bot-api:ro
+  telegram-api:
+    image: ${TELEGRAM_API_IMAGE:-aiogram/telegram-bot-api:latest}
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:?set API ID from my.telegram.org}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:?set API hash from my.telegram.org}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - telegram-files:/var/lib/telegram-bot-api
+volumes:
+  telegram-files:

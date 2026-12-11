@@ -1,0 +1,17 @@
+services:
+  bot:
+    depends_on: [cobalt]
+    environment:
+      COBALT_URL: http://cobalt:9000
+  cobalt:
+    image: ghcr.io/imputnet/cobalt:11.7.1-a636575@sha256:28540f81d2cffbd9d089c08438e39a7689a7cee7e9a5b0f60de93a22d19f5dbe
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    environment:
+      API_URL: http://cobalt:9000/
+      API_PORT: "9000"

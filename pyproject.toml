@@ -10,7 +10,6 @@ dependencies = [
     "pydantic>=2.11,<2.14",
     "yt-dlp[default]>=2026.11.23",
     "gallery-dl>=1.30,<2",
-    "instaloader>=4.14,<5",
 ]
 
 [dependency-groups]
