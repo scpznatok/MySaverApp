@@ -5,6 +5,7 @@ import pytest
 from aiohttp import web
 
 from mysaver.config import Config
+from mysaver.media import run
 from mysaver.model import MediaError, Request, Result
 from mysaver.providers import Cobalt, Fetcher, Providers, classify
 from mysaver.store import Store
@@ -91,9 +92,37 @@ async def test_cobalt_photo_and_audio_picker_without_external_network(tmp_path: 
             }
         )
 
+    await run(
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=0.2",
+        str(tmp_path / "picker.mp3"),
+        directory=tmp_path,
+        budget=2**20,
+    )
+    await run(
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=red:s=16x16",
+        "-frames:v",
+        "1",
+        str(tmp_path / "picker.jpg"),
+        directory=tmp_path,
+        budget=2**20,
+    )
+    audio, jpeg = (tmp_path / "picker.mp3").read_bytes(), (tmp_path / "picker.jpg").read_bytes()
+
     async def tunnel(request: web.Request) -> web.Response:
         kind = "audio/mpeg" if request.query.get("id") == "3" else "image/jpeg"
-        return web.Response(body=b"fixture", content_type=kind)
+        return web.Response(body=audio if kind == "audio/mpeg" else jpeg, content_type=kind)
 
     site.router.add_post("/", picker)
     site.router.add_get("/tunnel", tunnel)
@@ -118,6 +147,7 @@ async def test_cobalt_photo_and_audio_picker_without_external_network(tmp_path: 
     [
         ("HTTP Error 429", False),
         ("Private video", False),
+        ("HTTP Error 403: Forbidden", False),
         ("Unsupported URL", True),
     ],
 )

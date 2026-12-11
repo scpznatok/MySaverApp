@@ -65,7 +65,8 @@ class Threads:
             "fields": "id,media_type,media_url,permalink,shortcode,username,gif_url,children",
         }
         post = None
-        for _ in range(3):
+        seen: set[str] = set()
+        while True:
             page = await read_api(self.fetcher.public, THREADS_API + "profile_posts", params, headers)
             post = next(
                 (
@@ -83,6 +84,9 @@ class Threads:
             after = (paging.get("cursors") or {}).get("after")
             if not paging.get("next") or not isinstance(after, str):
                 break
+            if after in seen:
+                raise MediaError("pagination", "Threads API повторив сторінку.")
+            seen.add(after)
             params["after"] = after
         if post is None:
             raise MediaError("threads_post", "Threads API не повернув цей публічний допис.")
@@ -171,3 +175,104 @@ class Bluesky:
                 ]
             )
         )
+
+
+class InstagramOwner:
+    """Read authorized account media from Meta, not from a personal browser session."""
+
+    name = "Instagram"
+
+    def __init__(self, config: Config, fetcher: Fetcher):
+        self.config = config
+        self.fetcher = fetcher
+
+    def supports(self, request: Request) -> bool:
+        if not (
+            self.config.instagram_token
+            and self.config.instagram_owner
+            and re.fullmatch(r"v[0-9]{1,2}\.0", self.config.instagram_graph_version)
+            and request.platform == "instagram"
+        ):
+            return False
+        path = urlsplit(request.source).path.strip("/").split("/")
+        owner = self.config.instagram_owner
+        if request.action == "story":
+            return (
+                len(path) in (2, 3)
+                and path[:2] == ["stories", owner]
+                and (len(path) == 2 or path[2].isdigit())
+            )
+        return request.action in {"avatar", "profile_posts"} and path == [owner]
+
+    async def fetch(self, request: Request, directory: Path) -> Result:
+        # Shared/group/inline requests never unlock owner-authenticated content.
+        if not self.supports(request) or request.scope not in {
+            f"instagram-owner:{uid}" for uid in self.config.admins
+        }:
+            raise MediaError("access", "Ця дія доступна власнику в приватному чаті.")
+        base = "https://graph.instagram.com/" + self.config.instagram_graph_version + "/"
+        headers = {"Authorization": "Bearer " + self.config.instagram_token}
+        profile = await read_api(
+            self.fetcher.public, base + "me", {"fields": "user_id,username,profile_picture_url"}, headers
+        )
+        uid = str(profile.get("user_id") or "")
+        if (
+            not uid.isascii()
+            or not uid.isdigit()
+            or str(profile.get("username", "")).lower() != self.config.instagram_owner
+        ):
+            raise MediaError("identity", "Токен не належить вказаному профілю.")
+        urls: list[str] = []
+        if request.action == "avatar":
+            if url := profile.get("profile_picture_url"):
+                urls.append(url)
+        else:
+            target = urlsplit(request.source).path.strip("/").split("/")
+            wanted = target[2] if request.action == "story" and len(target) == 3 else ""
+            edge = "stories" if request.action == "story" else "media"
+            params = {
+                "fields": "id,media_type,media_url,permalink,children{media_url}",
+                "limit": str(self.config.batch),
+            }
+            seen: set[str] = set()
+            while True:
+                data = await read_api(self.fetcher.public, base + uid + "/" + edge, params, headers)
+                for row in data.get("data", []):
+                    if (
+                        wanted
+                        and str(row.get("id")) != wanted
+                        and (urlsplit(str(row.get("permalink") or "")).path.strip("/") != "/".join(target))
+                    ):
+                        continue
+                    if row.get("media_type") == "CAROUSEL_ALBUM":
+                        for child in (row.get("children") or {}).get("data", []):
+                            if child.get("media_url"):
+                                urls.append(child["media_url"])
+                    elif row.get("media_url"):
+                        urls.append(row["media_url"])
+                    if len(urls) >= self.config.batch:
+                        break
+                paging = data.get("paging") or {}
+                after = (paging.get("cursors") or {}).get("after")
+                if (
+                    (wanted and urls)
+                    or len(urls) >= self.config.batch
+                    or not paging.get("next")
+                    or not isinstance(after, str)
+                ):
+                    break
+                if after in seen:
+                    raise MediaError("pagination", "Meta повторила сторінку.")
+                seen.add(after)
+                params["after"] = after
+        if not urls:
+            raise MediaError("empty", "Meta не повернула доступних файлів для цього посилання.")
+        files = []
+        budget = self.config.max_upload * 2
+        for pos, url in enumerate(urls[: self.config.batch], 1):
+            item = await self.fetcher.file(
+                url, directory, f"instagram-{pos:03d}", min(self.config.max_upload, budget)
+            )
+            budget -= item.path.stat().st_size
+            files.append(item)
+        return Result(tuple(files))

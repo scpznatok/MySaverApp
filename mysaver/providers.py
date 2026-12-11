@@ -5,17 +5,18 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from aiofiles import open as open_file
 
 from .config import Config
+from .exports import NO_FILE_EXPORT, PUBLISHER_TRACKS, Jamendo
 from .links import DOMAINS, normalize, valid_remote
-from .media import AUDIO, CommandError, convert, run, slideshow, verified
+from .media import AUDIO, CommandError, audit_audio, convert, inspect_media, run, slideshow, verified
 from .model import Action, Artifact, Kind, MediaError, Request, Result
-from .social_api import Bluesky, Threads
+from .social_api import Bluesky, InstagramOwner, Threads
 from .store import Store
 
 FORMATS: dict[str, tuple[str, Kind]] = {
@@ -28,12 +29,23 @@ FORMATS: dict[str, tuple[str, Kind]] = {
     "audio/mpeg": ("mp3", "audio"),
     "audio/mp4": ("m4a", "audio"),
     "audio/aac": ("aac", "document"),
+    "audio/opus": ("opus", "document"),
+    "audio/flac": ("flac", "document"),
     "audio/ogg": ("ogg", "document"),
     "audio/wav": ("wav", "document"),
     "audio/x-wav": ("wav", "document"),
 }
 EXTENSIONS: dict[str, Kind] = {ext: kind for ext, kind in FORMATS.values()}
-EXTENSIONS.update({"mkv": "document", "vtt": "document", "srt": "document", "jpeg": "document"})
+EXTENSIONS.update(
+    {
+        "mkv": "document",
+        "vtt": "document",
+        "srt": "document",
+        "jpeg": "document",
+        "alac": "document",
+        "aiff": "document",
+    }
+)
 IMAGES = {"jpg", "jpeg", "png", "webp", "gif"}
 SUPPORTED_QUALITY = (360, 480, 720, 1080, 1440, 2160)
 
@@ -54,8 +66,19 @@ COBALT = {
     "bilibili",
     "loom",
 }
-YTDLP = set(DOMAINS) - {"threads", "wikimedia"}
-GALLERY = {"tiktok", "instagram", "pinterest", "imgur", "reddit", "x", "bluesky", "tumblr", "wikimedia"}
+YTDLP = set(DOMAINS) - {"threads", "wikimedia", "jamendo", *NO_FILE_EXPORT}
+GALLERY = {
+    "tiktok",
+    "instagram",
+    "pinterest",
+    "imgur",
+    "reddit",
+    "x",
+    "bluesky",
+    "tumblr",
+    "wikimedia",
+    "flickr",
+}
 
 
 def parts(request: Request) -> list[str]:
@@ -74,6 +97,22 @@ def instagram_profile(request: Request) -> bool:
 
 def instagram_story(request: Request) -> bool:
     return parts(request)[0] == "stories"
+
+
+def image_signature(path: Path, ext: str) -> bool:
+    with path.open("rb") as stream:
+        head = stream.read(12)
+    return (
+        ext in {"jpg", "jpeg"}
+        and head.startswith(b"\xff\xd8\xff")
+        or ext == "png"
+        and head.startswith(b"\x89PNG\r\n\x1a\n")
+        or ext == "webp"
+        and head[:4] == b"RIFF"
+        and head[8:12] == b"WEBP"
+        or ext == "gif"
+        and head[:6] in {b"GIF87a", b"GIF89a"}
+    )
 
 
 class Fetcher:
@@ -123,7 +162,8 @@ class Fetcher:
                         raise MediaError("remote_http", "Не вдалося отримати медіафайл.", True)
                     if response.content_length is not None and response.content_length > limit:
                         raise MediaError("file_size", "Файл перевищує доступний розмір.")
-                    fmt = FORMATS.get(response.content_type)
+                    mime = response.content_type
+                    fmt = FORMATS.get(mime)
                     if fmt is None and response.content_type == "application/octet-stream":
                         name = response.content_disposition.filename if response.content_disposition else ""
                         ext = Path(name or actual.path).suffix.lower().lstrip(".")
@@ -140,7 +180,19 @@ class Fetcher:
                             if total > limit:
                                 raise MediaError("file_size", "Файл перевищує доступний розмір.")
                             await file.write(chunk)
-                    return verified(path, kind, limit).files[0]
+                    artifact = verified(path, kind, limit).files[0]
+                    if ext in IMAGES:
+                        if not await asyncio.to_thread(image_signature, path, ext):
+                            raise MediaError(
+                                "format", "Провайдер повернув не зображення заявленого формату.", True
+                            )
+                    else:
+                        video, audio, _ = await inspect_media(path, max(limit * 4, 1))
+                        if (mime.startswith("video/") and not video) or (
+                            mime.startswith("audio/") and not audio
+                        ):
+                            raise MediaError("format", "Тип файла не відповідає заявленому формату.", True)
+                    return artifact
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 raise MediaError("remote_network", "Мережевий збій під час завантаження.", True) from exc
         raise MediaError("redirects", "Джерело повернуло забагато перенаправлень.", True)
@@ -165,6 +217,8 @@ class Cobalt:
             return False
         if request.platform == "instagram" and (instagram_story(request) or instagram_profile(request)):
             return False
+        if request.action == "photo_item":
+            return request.platform == "instagram"
         if request.action in {"photos", "slides", "original", "photos_audio"}:
             return request.platform == "tiktok" or (
                 request.action == "photos"
@@ -183,7 +237,7 @@ class Cobalt:
             "url": request.source,
             "downloadMode": "audio" if audio_mode else "auto",
             "audioFormat": "best"
-            if request.action == "m4a"
+            if request.action in {"original", "m4a"}
             else "opus"
             if request.action == "opus"
             else "mp3",
@@ -201,6 +255,8 @@ class Cobalt:
                     raise MediaError("rate_limit", "Провайдер просить зачекати.")
                 if response.status >= 500:
                     raise MediaError("cobalt_http", "Cobalt тимчасово недоступний.", True)
+                if response.status in {401, 403}:
+                    raise MediaError("access", "Cobalt не дозволив цей запит.")
                 result: dict[str, Any] = await response.json()
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             raise MediaError("cobalt_network", "Cobalt тимчасово недоступний.", True) from exc
@@ -218,6 +274,11 @@ class Cobalt:
             items: list[dict[str, Any]] = result.get("picker") or []
             if request.action in {"photos", "slides", "photos_audio"}:
                 items = [item for item in items if item.get("type") == "photo"]
+            if request.action == "photo_item":
+                position = request.range_start - 1
+                if not 0 <= position < len(items) or items[position].get("type") != "photo":
+                    raise MediaError("photo_item", "На цій позиції каруселі немає фото.")
+                items = [items[position]]
             if audio_mode:
                 raise MediaError("audio_picker", "Для цього посилання не отримано окремий звук.", True)
             if not items or len(items) > self.config.batch:
@@ -225,16 +286,18 @@ class Cobalt:
                     "picker_size", "Немає потрібних файлів або допис містить забагато елементів.", True
                 )
             files = []
+            remaining = size * 2
             for index, item in enumerate(items, 1):
                 files.append(
                     await self.fetcher.file(
                         str(item.get("url", "")),
                         directory,
                         f"media-{index:02d}",
-                        size,
+                        min(size, remaining),
                         True,
                     )
                 )
+                remaining -= files[-1].path.stat().st_size
             if request.action in {"slides", "photos_audio"}:
                 location = result.get("audio")
                 if not isinstance(location, str) or not location:
@@ -250,13 +313,21 @@ class Cobalt:
             raise MediaError("cobalt_result", "Потрібне медіа недоступне для цього посилання.", True)
         file = await self.fetcher.file(result["url"], directory, "media", size, True)
         ext = file.path.suffix[1:]
-        if request.action == "photos" and ext not in IMAGES:
+        if request.action == "photo_item" and request.range_start != 1:
+            raise MediaError("photo_item", "На цій позиції немає фото.")
+        if request.action in {"photos", "photo_item"} and ext not in IMAGES:
             raise MediaError("no_images", "У дописі немає доступних фото.", True)
-        target = "mp3" if request.action == "original" else request.action
-        if audio_mode and (ext != target or target == "opus"):
-            if target not in AUDIO:
-                raise MediaError("audio_format", "Запитаний формат недоступний.")
-            return await convert(file.path, cast(Action, target), size)
+        if audio_mode:
+            if request.action == "original":
+                video, audio, _ = await inspect_media(file.path, size * 4)
+                if video or not audio:
+                    raise MediaError("audio_format", "Провайдер не повернув окрему аудіодоріжку.", True)
+            elif not await audit_audio(file.path, request.action, size):
+                return await convert(file.path, request.action, size)
+        if request.action == "video" and (
+            ext not in {"mp4", "webm", "mkv"} or not (await inspect_media(file.path, size * 4))[0]
+        ):
+            raise MediaError("video_format", "Не отримано відеодоріжку.", True)
         return Result((file,))
 
 
@@ -267,6 +338,10 @@ def classify(stderr: str) -> MediaError:
     if any(
         word in error
         for word in (
+            "http error 401",
+            "http error 403",
+            "403 forbidden",
+            "authentication required",
             "sign in",
             "log in",
             "login required",
@@ -304,11 +379,32 @@ class YtDlp:
         self.config = config
 
     def supports(self, request: Request) -> bool:
-        if request.platform not in YTDLP or request.action in {"photos", "slides", "original", "board"}:
+        if request.platform not in YTDLP:
+            return False
+        if request.platform in {"soundcloud", "bandcamp"}:
+            path = urlsplit(request.source).path
+            if request.platform == "bandcamp" and not path.startswith("/track/"):
+                return False
+            if request.platform == "soundcloud" and (
+                path.startswith(("/discover", "/charts", "/search")) or "/sets/" in path
+            ):
+                return False
+            return request.action in {*AUDIO, "original"}
+        if request.platform == "tiktok" and request.action in {"cover", "detail", "original"}:
+            return True
+        if request.action in {"photos", "slides", "original", "board"}:
             return False
         if request.platform == "instagram" and (instagram_story(request) or instagram_profile(request)):
             return False
-        if request.action in {"cover", "subtitles", "playlist", "playlist_mp3"}:
+        if request.action in {
+            "cover",
+            "subtitles",
+            "playlist",
+            "playlist_mp3",
+            "detail",
+            "trim",
+            "trim_audio",
+        }:
             return request.platform == "youtube"
         return request.action in {"video", *AUDIO}
 
@@ -346,6 +442,39 @@ class YtDlp:
             args.extend(("--yes-playlist", "--playlist-items", f"{request.range_start}:{stop}"))
         else:
             args.append("--no-playlist")
+        if action == "detail":
+            try:
+                raw = await run(
+                    sys.executable,
+                    "-m",
+                    "yt_dlp",
+                    *args,
+                    "--skip-download",
+                    "--dump-single-json",
+                    "--",
+                    youtube_url(request),
+                    directory=directory,
+                    budget=size,
+                )
+                meta = json.loads(raw)
+            except (CommandError, ValueError) as exc:
+                if isinstance(exc, CommandError):
+                    raise classify(exc.stderr) from exc
+                raise MediaError("metadata", "Некоректна відповідь джерела.") from exc
+            available = sorted(
+                {
+                    f["height"]
+                    for f in meta.get("formats", [])
+                    if isinstance(f.get("height"), int)
+                    and f.get("vcodec") not in {None, "none"}
+                    and not f.get("has_drm")
+                }
+            )
+            text = f"{meta.get('title', '')} · {meta.get('duration', 0)} с\nЯкість: " + (
+                ", ".join(f"{v}p" for v in available) or "не вказано"
+            )
+            description = str(meta.get("description") or "")
+            return Result(text=(text + ("\n" + description if description else ""))[:3500])
         if action == "cover":
             args.extend(("--skip-download", "--write-thumbnail"))
         elif action == "subtitles":
@@ -364,11 +493,18 @@ class YtDlp:
                     "srt",
                 )
             )
-        elif action in AUDIO or action == "playlist_mp3":
-            target = "mp3" if playlist else action
+        elif action in AUDIO or action in {"playlist_mp3", "original", "trim_audio"}:
+            target = "mp3" if playlist or action == "trim_audio" else action
             preferred = {"mp3": "mp3", "m4a": "m4a", "opus": "webm"}.get(target)
-            fmt = f"ba[ext={preferred}]/ba/b" if preferred else "ba/b"
-            args.extend(("-f", fmt, "-x", "--audio-format", target, "--audio-quality", "2"))
+            fmt = "ba" if action == "original" else f"ba[ext={preferred}]/ba/b" if preferred else "ba/b"
+            if request.platform == "soundcloud":
+                fmt = "download"
+            elif request.platform == "bandcamp":
+                # Free-download offerings, never the embedded mp3-128 player.
+                fmt = "flac/alac/wav/mp3-320"
+            args.extend(("-f", fmt))
+            if action != "original":
+                args.extend(("-x", "--audio-format", target, "--audio-quality", "2"))
         else:
             cap = request.quality
             args.extend(
@@ -410,6 +546,18 @@ class YtDlp:
                 continue
             if action == "subtitles" and ext not in {"vtt", "srt"}:
                 continue
+            if action in AUDIO or action in {"playlist_mp3", "trim_audio"}:
+                required = "mp3" if action in {"playlist_mp3", "trim_audio"} else action
+                if not await audit_audio(item, required, size):
+                    continue
+            if action in {"video", "trim", "playlist"} and (
+                ext != "mp4" or not (await inspect_media(item, size * 4))[0]
+            ):
+                continue
+            if action == "original":
+                video, audio, _ = await inspect_media(item, size * 4)
+                if not audio or video:
+                    continue
             if item.stat().st_size > size:
                 raise MediaError("file_size", "Результат перевищує доступний розмір.")
             output_budget -= item.stat().st_size
@@ -421,7 +569,9 @@ class YtDlp:
             if failure:
                 raise failure
             raise MediaError("no_output", "Файл або субтитри цією мовою недоступні.", True)
-        note = ""
+        if action in {"trim", "trim_audio"}:
+            return await convert(files[0].path, action, size, request.start, request.end)
+        note = f"Джерело: {request.platform}" if request.platform in PUBLISHER_TRACKS else ""
         if playlist:
             note = f"Готово файлів · {len(files)}. Межа за один запит · {self.config.batch}."
             if failure:
@@ -441,8 +591,10 @@ class Gallery:
             return False
         if request.platform == "instagram" and (instagram_story(request) or instagram_profile(request)):
             return False
-        return request.action in {"photos", "board"} or (
-            request.action == "video" and request.platform in {"imgur", "wikimedia", "tumblr"}
+        return (
+            request.action in {"photos", "board"}
+            or (request.action == "photo_item" and request.platform == "instagram")
+            or (request.action == "video" and request.platform in {"imgur", "wikimedia", "tumblr"})
         )
 
     async def fetch(self, request: Request, directory: Path) -> Result:
@@ -474,7 +626,7 @@ class Gallery:
         for index, url in enumerate(urls[:count], request.range_start):
             path = await self.fetcher.file(url, directory, f"image-{index:03d}", min(size, size * 2 - total))
             total += path.path.stat().st_size
-            if request.action != "photos" or path.path.suffix[1:] in IMAGES:
+            if request.action not in {"photos", "photo_item"} or path.path.suffix[1:] in IMAGES:
                 files.append(path)
         if not files:
             raise MediaError("no_images", "У дописі немає доступних файлів.", True)
@@ -484,56 +636,13 @@ class Gallery:
         return Result(tuple(files), note)
 
 
-class Instagram:
-    name = "Instaloader"
-
-    def __init__(self, config: Config, fetcher: Fetcher):
-        self.config = config
-        self.fetcher = fetcher
-
-    def supports(self, request: Request) -> bool:
-        return request.platform == "instagram" and (
-            request.action == "avatar"
-            and instagram_profile(request)
-            or request.action == "story"
-            and instagram_story(request)
-            and self.config.instagram_session
-        )
-
-    async def fetch(self, request: Request, directory: Path) -> Result:
-        script = Path(__file__).with_name("instagram.py")
-        try:
-            output = await run(
-                sys.executable,
-                str(script),
-                request.action,
-                request.source,
-                str(self.config.batch),
-                directory=directory,
-                budget=self.config.max_upload,
-                extra_env=("INSTAGRAM_LOGIN", "INSTAGRAM_SESSION_FILE"),
-            )
-            data: dict[str, Any] = json.loads(output)
-        except (CommandError, ValueError) as exc:
-            raise MediaError("instagram_session", "Не вдалося отримати публічне медіа Instagram.") from exc
-        if data.get("private"):
-            raise MediaError("access", "Доступні лише публічні профілі.")
-        if not data.get("urls"):
-            raise MediaError("no_story", "Публічних історій або фото за цим посиланням немає.")
-        files = []
-        for index, url in enumerate(data["urls"], 1):
-            files.append(
-                await self.fetcher.file(url, directory, f"instagram-{index:03d}", self.config.max_upload)
-            )
-        return Result(tuple(files))
-
-
 class Providers:
     def __init__(self, config: Config, store: Store, fetcher: Fetcher):
         self.config = config
         self.store = store
         self.options: tuple[Provider, ...] = (
-            Instagram(config, fetcher),
+            Jamendo(config, fetcher),
+            InstagramOwner(config, fetcher),
             Threads(config, fetcher),
             Cobalt(config, fetcher),
             Bluesky(config, fetcher),
@@ -541,6 +650,7 @@ class Providers:
             Gallery(config, fetcher),
         )
         self.cooldown: dict[tuple[str, str], float] = {}
+        self.provider_slots = {provider.name: asyncio.Semaphore(1) for provider in self.options}
 
     def choices(self, request: Request) -> list[Provider]:
         return [
@@ -565,7 +675,9 @@ class Providers:
         elif platform == "instagram" and path.startswith("/stories/"):
             candidates = ("story",)
         elif platform == "instagram" and instagram_profile(Request(platform, source, "avatar")):
-            candidates = ("avatar",)
+            candidates = ("avatar", "profile_posts")
+        elif platform in PUBLISHER_TRACKS:
+            candidates = ("original", "mp3", "m4a", "opus", "wav")
         elif platform == "youtube":
             playlist: tuple[Action, ...] = (
                 ("playlist", "playlist_mp3") if "list" in parse_qs(urlsplit(source).query) else ()
@@ -578,6 +690,10 @@ class Providers:
                     "mp3",
                     "m4a",
                     "opus",
+                    "wav",
+                    "detail",
+                    "trim",
+                    "trim_audio",
                     "cover",
                     "subtitles",
                     *playlist,
@@ -587,16 +703,20 @@ class Providers:
             candidates = (
                 ("original",)
                 if "/music/" in path
-                else ("photos", "photos_audio", "slides", "original")
+                else ("photos", "photos_audio", "slides", "original", "cover", "detail")
                 if "/photo/" in path
-                else ("video", "mp3", "original", "photos", "photos_audio", "slides")
+                else ("video", "mp3", "original", "photos", "photos_audio", "slides", "cover", "detail")
                 if len(path.strip("/").split("/")) <= 1
-                else ("video", "mp3", "original")
+                else ("video", "mp3", "original", "cover", "detail")
             )
         elif platform == "threads":
             candidates = ("post",)
         elif platform in {"instagram", "reddit", "x", "bluesky", "pinterest", "snapchat"}:
-            candidates = ("post", "video", "photos")
+            candidates = (
+                ("post", "video", "photos", "photo_item")
+                if platform == "instagram"
+                else ("post", "video", "photos")
+            )
         elif platform in GALLERY:
             candidates = ("video", "photos")
         else:
@@ -629,7 +749,8 @@ class Providers:
             target = directory / f"provider-{index}"
             await asyncio.to_thread(target.mkdir)
             try:
-                result = await provider.fetch(request, target)
+                async with self.provider_slots.setdefault(provider.name, asyncio.Semaphore(1)):
+                    result = await provider.fetch(request, target)
             except MediaError as exc:
                 last = exc
                 await self.store.attempt(provider.name, platform, exc.code)

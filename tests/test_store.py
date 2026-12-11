@@ -82,22 +82,15 @@ async def test_platform_and_group_controls(store: Store):
     assert not await store.toggle_auto(-55)
 
 
-async def test_recognition_limits_are_atomic(store: Store):
-    own = await asyncio.gather(*(store.reserve_recognition(1) for _ in range(8)))
-    assert own.count(True) == 3
-    shared = await asyncio.gather(*(store.reserve_recognition(user) for user in range(2, 12)))
-    assert shared.count(True) == 7
-
-
 async def test_admin_snapshot_counts_deliveries_separately_from_deduplicated_jobs(store: Store):
     request = Request("youtube", "source", "mp3")
     first, second = Subscriber(1, 1, 10), Subscriber(2, 2, 20)
     job = await store.enqueue(request, first)
     await store.enqueue(request, second)
 
-    queue, cache, groups, recognition = await store.runtime_stats()
+    queue, cache, groups = await store.runtime_stats()
     assert [(row["state"], row["n"]) for row in queue] == [("queued", 1)]
-    assert (cache, groups, recognition) == (0, 0, 0)
+    assert (cache, groups) == (0, 0)
     assert await store.claim(()) == job
     assert await store.next_delivery(job.id) == first
     await store.delivered(first, True)

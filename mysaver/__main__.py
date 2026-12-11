@@ -16,7 +16,6 @@ from .bot import Interface
 from .config import Config
 from .jobs import Jobs
 from .links import PublicResolver
-from .music import Music
 from .providers import Fetcher, Providers
 from .store import Store
 
@@ -81,11 +80,10 @@ async def serve(config: Config) -> None:
             aiohttp.ClientSession(timeout=timeout) as internal,
         ):
             providers = Providers(config, store, Fetcher(public, internal, config.cobalt))
-            music = Music(public, config.music_contact, config.audd)
-            jobs = Jobs(config, store, bot, providers, music)
+            jobs = Jobs(config, store, bot, providers)
             dispatcher = Dispatcher()
             dispatcher.errors.register(report_error)
-            dispatcher.include_router(Interface(config, store, providers, jobs, music).router())
+            dispatcher.include_router(Interface(config, store, providers, jobs).router())
             await jobs.start()
             try:
                 await dispatcher.start_polling(

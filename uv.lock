@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.13'",
@@ -752,18 +752,6 @@ wheels = [
 ]
 
 [[package]]
-name = "instaloader"
-version = "4.16.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d0/61/c05ba30457c2c125980a8953cc32324087b49f7cc482731afa4e9acecca6/instaloader-4.16.1.tar.gz", hash = "sha256:5613cbe1bf1f24c19c955e3fd063ada9809ec442da76e9b4753bb1bf817d21ac", size = 74752, upload-time = "2026-11-29T16:54:49.887Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/f2/5ceb906ede1467d50c19f12170df106437f6ca83154b1cfa3897a993a06e/instaloader-4.16.1-py3-none-any.whl", hash = "sha256:b32f1b0ace9fc0ac78a7e4b75f2f26f440daa89a129ba07e88817bdfb4b3e38e", size = 75823, upload-time = "2026-11-29T16:54:48.818Z" },
-]
-
-[[package]]
 name = "magic-filter"
 version = "1.0.12"
 source = { registry = "https://pypi.org/simple" }
@@ -949,7 +937,6 @@ dependencies = [
     { name = "aiohttp" },
     { name = "aiosqlite" },
     { name = "gallery-dl" },
-    { name = "instaloader" },
     { name = "pydantic" },
     { name = "yt-dlp", extra = ["default"] },
 ]
@@ -969,7 +956,6 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.13,<4" },
     { name = "aiosqlite", specifier = ">=0.21,<1" },
     { name = "gallery-dl", specifier = ">=1.30,<2" },
-    { name = "instaloader", specifier = ">=4.14,<5" },
     { name = "pydantic", specifier = ">=2.11,<2.14" },
     { name = "yt-dlp", extras = ["default"], specifier = ">=2026.11.23" },
 ]

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS preferences (
     PRIMARY KEY(user, platform)
 );
 CREATE TABLE IF NOT EXISTS blocked (platform TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS user_auto (user INTEGER, platform TEXT, PRIMARY KEY(user,platform));
 CREATE TABLE IF NOT EXISTS auto_groups (chat INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS errors (
     id INTEGER PRIMARY KEY, platform TEXT NOT NULL, code TEXT NOT NULL, happened INTEGER NOT NULL
@@ -50,10 +51,6 @@ CREATE TABLE IF NOT EXISTS outcomes (
 );
 CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY, value INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recognition_usage (
-    day INTEGER NOT NULL, user INTEGER NOT NULL, used INTEGER NOT NULL,
-    PRIMARY KEY(day,user)
 );
 CREATE TABLE IF NOT EXISTS health (
     provider TEXT NOT NULL, platform TEXT NOT NULL, code TEXT NOT NULL,
@@ -69,10 +66,12 @@ class Store:
 
     @classmethod
     async def open(cls, path: Path) -> "Store":
+        from .collections import SCHEMA as COLLECTION_SCHEMA
+
         db = await aiosqlite.connect(path, isolation_level=None)
         db.row_factory = aiosqlite.Row
         try:
-            async with db.executescript(SCHEMA):
+            async with db.executescript(SCHEMA + COLLECTION_SCHEMA):
                 pass
             return cls(db)
         except BaseException:
@@ -107,6 +106,10 @@ class Store:
 
     async def recover(self) -> list[Subscriber]:
         async with self.atomic():
+            await self.write("UPDATE collection_items SET state='uncertain' WHERE state='sending'")
+            await self.write("""UPDATE subscribers SET state='pending' WHERE state='sending' AND EXISTS
+                (SELECT 1 FROM collection_items WHERE chat=subscribers.chat
+                 AND message=subscribers.message)""")
             uncertain = await self.rows("SELECT * FROM subscribers WHERE state='sending'")
             await self.write("UPDATE subscribers SET state='uncertain' WHERE state='sending'")
             await self.write(
@@ -240,24 +243,6 @@ class Store:
             row = await self.one("SELECT value FROM counters WHERE name=?", (name,))
         return int(row["value"]) if row else 0
 
-    async def reserve_recognition(self, user: int) -> bool:
-        day = int(time.time()) // 86400
-        async with self.atomic():
-            row = await self.one(
-                """SELECT COALESCE(SUM(used),0) total,
-                   COALESCE(SUM(CASE WHEN user=? THEN used END),0) personal
-                   FROM recognition_usage WHERE day=?""",
-                (user, day),
-            )
-            if row is None or row["total"] >= 10 or row["personal"] >= 3:
-                return False
-            await self.write(
-                "INSERT INTO recognition_usage VALUES (?,?,1) "
-                "ON CONFLICT(day,user) DO UPDATE SET used=used+1",
-                (day, user),
-            )
-            return True
-
     async def seen(self, user: int) -> None:
         async with self.lock:
             await self.write(
@@ -287,6 +272,19 @@ class Store:
                 await self.write("INSERT OR IGNORE INTO blocked VALUES (?)", (platform,))
             else:
                 await self.write("DELETE FROM blocked WHERE platform=?", (platform,))
+
+    async def user_auto(self, user: int, platform: str) -> bool:
+        async with self.lock:
+            return bool(
+                await self.one("SELECT 1 FROM user_auto WHERE user=? AND platform=?", (user, platform))
+            )
+
+    async def toggle_user_auto(self, user: int, platform: str) -> bool:
+        async with self.atomic():
+            if await self.write("DELETE FROM user_auto WHERE user=? AND platform=?", (user, platform)):
+                return False
+            await self.write("INSERT INTO user_auto VALUES (?,?)", (user, platform))
+            return True
 
     async def auto_enabled(self, chat: int) -> bool:
         async with self.lock:
@@ -328,7 +326,6 @@ class Store:
             await self.write("DELETE FROM jobs WHERE finished < ?", (now - 30 * 86400,))
             await self.write("DELETE FROM errors WHERE happened < ?", (now - 30 * 86400,))
             await self.write("DELETE FROM files WHERE expires <= ?", (now,))
-            await self.write("DELETE FROM recognition_usage WHERE day < ?", (now // 86400 - 2,))
 
     async def stats(self) -> tuple[int, int, int, list[aiosqlite.Row]]:
         async with self.lock:
@@ -364,7 +361,7 @@ class Store:
             )
         return deliveries, sources
 
-    async def runtime_stats(self) -> tuple[list[aiosqlite.Row], int, int, int]:
+    async def runtime_stats(self) -> tuple[list[aiosqlite.Row], int, int]:
         now = int(time.time())
         async with self.lock:
             queue = await self.rows(
@@ -373,12 +370,8 @@ class Store:
             )
             cache = await self.one("SELECT COUNT(*) n FROM files WHERE expires>?", (now,))
             groups = await self.one("SELECT COUNT(*) n FROM auto_groups")
-            recognition = await self.one(
-                "SELECT COALESCE(SUM(used),0) n FROM recognition_usage WHERE day=?", (now // 86400,)
-            )
         return (
             queue,
             int(cache["n"]) if cache else 0,
             int(groups["n"]) if groups else 0,
-            int(recognition["n"]) if recognition else 0,
         )

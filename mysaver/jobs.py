@@ -8,10 +8,10 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 
+from . import collections
 from .config import Config
 from .media import convert, workspace
 from .model import Artifact, Job, Kind, MediaError, Request, Result, Subscriber, TelegramFile
-from .music import Music
 from .providers import Providers
 from .store import Store
 
@@ -35,13 +35,11 @@ class Jobs:
         store: Store,
         bot: Bot,
         providers: Providers,
-        music: Music,
     ):
         self.config = config
         self.store = store
         self.bot = bot
         self.providers = providers
-        self.music = music
         self.wake = asyncio.Event()
         self.scheduler = asyncio.Lock()
         self.active: dict[int, tuple[str, asyncio.Task[None]]] = {}
@@ -115,13 +113,26 @@ class Jobs:
 
     async def process(self, job: Job) -> None:
         request = job.request
-        is_cacheable = request.action not in {"recognize", "story", "playlist", "playlist_mp3", "board"}
+        is_cacheable = request.action not in {"story", "playlist", "playlist_mp3", "board"}
         try:
             if request.platform != "local" and await self.store.disabled(request.platform):
                 raise MediaError("platform_disabled", "Платформу вимкнено.")
             disk = await asyncio.to_thread(shutil.disk_usage, self.temp)
             if disk.free < self.config.max_upload * 5 * self.config.workers:
                 raise MediaError("disk_limit", "На сервері замало місця для обробки. Спробуй пізніше.")
+            if (request.action in {"playlist", "playlist_mp3"} and request.platform == "youtube") or (
+                request.action == "board" and request.platform == "pinterest"
+            ):
+                if request.platform not in self.config.platforms or not self.providers.choices(request):
+                    raise MediaError("unsupported", "Маршрут колекції не перевірено.")
+                async with workspace(self.temp) as directory:
+                    while sub := await self.store.next_delivery(job.id):
+                        try:
+                            await collections.deliver(self, request, sub, directory)
+                        except MediaError as exc:
+                            await self.store.delivered(sub, False)
+                            await self.status(sub, str(exc))
+                return
             async with asyncio.timeout(self.config.timeout), workspace(self.temp) as directory:
                 files = await self.store.get_cache(job.key) if is_cacheable else ()
                 result: Result | None = None
@@ -210,11 +221,6 @@ class Jobs:
         if not source.is_file() or source.stat().st_size > self.config.max_input:
             raise MediaError("input_size", "Файл перевищує дозволений розмір або недоступний.")
         result = await convert(source, request.action, self.config.max_upload, request.start, request.end)
-        if request.action == "recognize":
-            user = int(request.scope.split(":")[1])
-            if not await self.store.reserve_recognition(user):
-                raise MediaError("recognition_limit", "Денний ліміт розпізнавання вичерпано.")
-            return await self.music.recognize(result.files[0].path)
         return result
 
     async def complete(self, sub: Subscriber, caption: str) -> None:

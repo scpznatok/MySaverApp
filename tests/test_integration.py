@@ -7,14 +7,11 @@ from unittest.mock import AsyncMock
 import aiohttp
 import pytest
 from aiogram import Bot
-from aiohttp import web
 
-from mysaver import music
 from mysaver.__main__ import instance
 from mysaver.config import Config
 from mysaver.jobs import Jobs
 from mysaver.model import Artifact, Request, Result, Subscriber
-from mysaver.music import Music
 from mysaver.providers import Fetcher, Providers
 from mysaver.store import Store
 
@@ -60,7 +57,7 @@ async def test_two_requests_share_worker_and_reuse_telegram_file_id(tmp_path: Pa
         async with aiohttp.ClientSession() as session:
             providers = Providers(config, store, Fetcher(session, session, ""))
             providers.options = (AssetProvider(),)
-            jobs = Jobs(config, store, cast(Bot, bot), providers, Music(session, "", ""))
+            jobs = Jobs(config, store, cast(Bot, bot), providers)
             req = Request("tiktok", "https://www.tiktok.com/@test/photo/123", "photos", 2160)
             one, two = await asyncio.gather(
                 store.enqueue(req, Subscriber(1, 1, 11)),
@@ -84,65 +81,3 @@ async def test_two_requests_share_worker_and_reuse_telegram_file_id(tmp_path: Pa
             assert not await asyncio.to_thread(list, jobs.temp.glob("*"))
     finally:
         await store.close()
-
-
-async def test_search_and_recognition_use_metadata_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    app = web.Application()
-    received = []
-
-    async def search(request: web.Request) -> web.Response:
-        received.append(request.query["query"])
-        assert request.headers["User-Agent"].startswith("MySaver/")
-        return web.json_response(
-            {
-                "recordings": [
-                    {
-                        "id": "36aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                        "title": "Song",
-                        "artist-credit": [{"name": "Performer"}],
-                        "disambiguation": "live",
-                    }
-                ]
-            }
-        )
-
-    async def recognize(request: web.Request) -> web.Response:
-        posted = await request.post()
-        assert posted["api_token"] == "fixture-token"
-        payload = posted["file"]
-        assert isinstance(payload, web.FileField)
-        assert payload.file.read() == b"sample"
-        return web.json_response(
-            {
-                "status": "success",
-                "result": {
-                    "artist": "Performer",
-                    "title": "Song",
-                    "album": "Release",
-                },
-            }
-        )
-
-    app.router.add_get("/search", search)
-    app.router.add_post("/recognize", recognize)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    try:
-        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
-        monkeypatch.setattr(music, "SEARCH_ENDPOINT", base + "/search")
-        monkeypatch.setattr(music, "AUDD_ENDPOINT", base + "/recognize")
-        sample = tmp_path / "sample.mp3"
-        sample.write_bytes(b"sample")
-        async with aiohttp.ClientSession() as session:
-            service = Music(session, "https://example.org", "fixture-token")
-            matches = await service.search("Song?")
-            assert "Song · Performer · live" in matches
-            assert matches == await service.search("Song?")
-            assert received == [r"Song\?"]
-            result = await service.recognize(sample)
-        assert "Performer · Song" in result.text
-        assert not result.files
-    finally:
-        await runner.cleanup()
