@@ -252,3 +252,22 @@ async def test_owner_media_requires_private_admin_scope_and_correct_meta_identit
             0
         ].path == image
         assert file.await_args is not None and file.await_args.args[0].endswith("/correct")
+
+
+async def test_quality_menu_uses_unique_unprotected_heights_from_this_video(tmp_path, monkeypatch):
+    metadata = {
+        "title": "Fixture",
+        "description": "Own video",
+        "formats": [
+            {"height": 240, "vcodec": "h264"},
+            {"height": 240, "vcodec": "vp9"},
+            {"height": 720, "vcodec": "vp9"},
+            {"height": 1080, "vcodec": "h264", "has_drm": True},
+            {"height": 999, "vcodec": "none"},
+        ],
+    }
+    monkeypatch.setattr(providers, "run", AsyncMock(return_value=json.dumps(metadata).encode()))
+    result = await YtDlp(cfg(tmp_path)).fetch(
+        Request("youtube", "https://www.youtube.com/watch?v=abcdefghijk", "detail"), tmp_path
+    )
+    assert result.quality_heights == (240, 720) and "Own video" in result.text

@@ -29,6 +29,7 @@ from .config import Config
 from .exports import NO_FILE_EXPORT
 from .jobs import CANCEL, Jobs, timestamp
 from .links import links, normalize
+from .media import workspace
 from .model import Action, MediaError, Request, Subscriber
 from .providers import SUPPORTED_QUALITY, Providers
 from .store import Store
@@ -100,6 +101,7 @@ class Menu:
     quality: int = 720
     file_id: str = ""
     unique_file: str = ""
+    quality_options: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,15 +337,34 @@ class Interface:
             return
         if args[0] == "quality":
             await query.answer()
-            rows = chunks([button(f"{value}p", f"pick:{args[1]}:{value}") for value in SUPPORTED_QUALITY])
-            await message.edit_text("Обери межу якості.", reply_markup=keyboard(rows))
+            if menu.platform != "youtube" or "video" not in menu.actions:
+                return
+            options: tuple[int, ...] = ()
+            if "detail" in menu.actions:
+                try:
+                    async with asyncio.timeout(18), workspace(self.jobs.temp) as temp:
+                        detail = await self.providers.fetch(
+                            Request(menu.platform, menu.sources[0], "detail"), temp
+                        )
+                        options = detail.quality_heights
+                except (MediaError, TimeoutError):
+                    pass
+            label = (
+                "Якість, яку пропонує це відео:"
+                if options
+                else "Не вдалося підтвердити формати. Обери лише верхню межу якості:"
+            )
+            options = options or SUPPORTED_QUALITY
+            self.menus[args[1]] = replace(menu, quality_options=options)
+            rows = chunks([button(f"{value}p", f"pick:{args[1]}:{value}") for value in options])
+            await message.edit_text(label, reply_markup=keyboard(rows))
             return
         if args[0] not in {"do", "pick", "range"} or len(args) != 3 or not args[2].isdigit():
             await query.answer()
             return
         index = int(args[2])
         if (args[0] in {"do", "range"} and index >= len(menu.actions)) or (
-            args[0] == "pick" and index not in SUPPORTED_QUALITY
+            args[0] == "pick" and index not in menu.quality_options
         ):
             await query.answer()
             return

@@ -29,4 +29,4 @@ jobs:
           TELEGRAM_API_ID: "1"
           TELEGRAM_API_HASH: config-check-only
       - run: docker build -t mysaver:ci .
-      - run: docker run --rm --read-only --network none mysaver:ci python -c "import mysaver.bot; from shutil import which; assert which('ffmpeg') and which('ffprobe')"
+      - run: docker run --rm --read-only --network none mysaver:ci python -c "import mysaver.bot; from shutil import which; assert which('ffmpeg') and which('ffprobe') and which('deno')"
