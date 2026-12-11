@@ -78,6 +78,7 @@ class Artifact:
 class Result:
     files: tuple[Artifact, ...] = ()
     text: str = ""
+    quality_heights: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

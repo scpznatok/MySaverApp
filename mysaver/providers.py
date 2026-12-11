@@ -468,13 +468,17 @@ class YtDlp:
                     if isinstance(f.get("height"), int)
                     and f.get("vcodec") not in {None, "none"}
                     and not f.get("has_drm")
+                    and 0 < f["height"] <= 8192
                 }
             )
             text = f"{meta.get('title', '')} · {meta.get('duration', 0)} с\nЯкість: " + (
                 ", ".join(f"{v}p" for v in available) or "не вказано"
             )
             description = str(meta.get("description") or "")
-            return Result(text=(text + ("\n" + description if description else ""))[:3500])
+            return Result(
+                text=(text + ("\n" + description if description else ""))[:3500],
+                quality_heights=tuple(available),
+            )
         if action == "cover":
             args.extend(("--skip-download", "--write-thumbnail"))
         elif action == "subtitles":

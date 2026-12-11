@@ -1,6 +1,7 @@
 FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
 FROM python:3.12-slim-bookworm
 COPY --from=uv /uv /usr/local/bin/uv
+COPY --from=denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --create-home mysaver \
